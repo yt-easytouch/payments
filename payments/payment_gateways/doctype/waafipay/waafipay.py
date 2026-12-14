@@ -261,7 +261,6 @@ class WaafiPay(Document):
             }
         response = self._post(data)
         params = response.get("params") or {}
-
         if response.get("responseMsg") != "RCS_SUCCESS" or not params.get("hppUrl"):
             return {
                 "status": False,
@@ -330,15 +329,21 @@ class WaafiPay(Document):
         if not self.webhook_url.startswith("https://"):
             frappe.throw(_("WaafiPay needs a public HTTPS address. This site's URL is {0}.").format(self.webhook_url))
 
-        service = "WEBHOOK_UPDATE" if self.webhook_id else "WEBHOOK_REGISTER"
-        data = self._build_request(service)
-        data["serviceParams"] = self._hpp_params(url=self.webhook_url, description=f"Easytouch {self.name}")
-        if self.webhook_id:
-            data["serviceParams"]["webhookId"] = self.webhook_id
+        description = f"Easytouch {self.name}"
+        if self.webhook_id and self.get_password("webhook_secret", raise_exception=False):
+            ok, response = self._webhook_call(
+                "WEBHOOK_UPDATE", url=self.webhook_url, description=description, webhookId=_webhook_id(self.webhook_id)
+            )
+        else:
+            # A webhook whose secret is not stored here can't be verified, so ours are replaced.
+            _, listing = self._webhook_call("WEBHOOK_LIST")
+            for hook in (listing.get("params") or {}).get("data") or []:
+                if hook.get("url") == self.webhook_url or str(hook.get("description") or "") == description:
+                    self._webhook_call("WEBHOOK_DELETE", webhookId=_webhook_id(hook.get("id")))
+            ok, response = self._webhook_call("WEBHOOK_REGISTER", url=self.webhook_url, description=description)
 
-        response = self._post(data)
         params = response.get("params") or {}
-        if response.get("responseMsg") != "RCS_SUCCESS":
+        if not ok:
             frappe.throw(self._extract_error_message(response), title=_("Webhook not registered"))
 
         # WaafiPay returns the secret only when it creates one.
@@ -347,6 +352,14 @@ class WaafiPay(Document):
         self.webhook_id = str(params.get("webhookId") or self.webhook_id or "")
         self.save()
         return {"webhook_id": self.webhook_id, "webhook_url": self.webhook_url}
+
+    def _webhook_call(self, service, **params):
+        data = self._build_request(service)
+        data["serviceParams"] = self._hpp_params(**params)
+        response = self._post(data)
+        # Webhook services answer errorCode "0" with a plain message, not RCS_SUCCESS.
+        ok = str(response.get("errorCode")) == "0" or response.get("responseMsg") == "RCS_SUCCESS"
+        return ok, response
 
     def verify_webhook(self, timestamp, event_id, signature, body: bytes) -> bool:
         secret = self.get_password("webhook_secret", raise_exception=False)
@@ -448,7 +461,8 @@ def create_mode_of_payment(gateway, payment_type="General"):
 @frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 def hpp_return(result=None, **kwargs):
     """Where WaafiPay sends the payer back. It tells the app; the payment is only trusted after check_payment."""
-    result = "success" if result == "success" else "failure"
+    # WaafiPay may append its own query to ours, so "success?..." still counts.
+    result = "success" if str(result or "").startswith("success") else "failure"
     message = _("Payment received. Finishing your order…") if result == "success" else _("The payment was not completed.")
     html = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -466,12 +480,21 @@ def webhook(**kwargs):
     """WaafiPay payment events. Signed with the webhook secret; apps confirm through check_payment."""
     headers = frappe.request.headers
     body = frappe.request.get_data()
+    try:
+        event = json.loads(body or b"{}")
+    except ValueError:
+        event = {}
+    # Registration sends an unsigned test ping that must get a 200 within a second.
+    if event.get("event") == "webhook.test" or headers.get("User-Agent", "").startswith("WPNotifyService-Test"):
+        return Response("ok", status=200)
+
     # A JSON body replaces form_dict, so the query string has to be read directly.
     gateway = frappe.request.args.get("gateway")
     if not (gateway and frappe.db.exists("WaafiPay", gateway)):
         return Response("unknown gateway", status=404)
 
     settings = frappe.get_doc("WaafiPay", gateway)
+    payment = event.get("payment") or {}
     if not settings.verify_webhook(
         headers.get("X-Webhook-Timestamp"),
         headers.get("X-Webhook-Event-Id"),
@@ -479,23 +502,32 @@ def webhook(**kwargs):
         body,
     ):
         frappe.logger("waafipay").warning({"webhook": "bad signature", "gateway": gateway})
+        # Still safe to nudge: the handlers confirm the payment with WaafiPay, never from this body.
+        _run_webhook_handlers(payment.get("reference_id"), {})
         return Response("invalid signature", status=401)
 
-    event = json.loads(body or b"{}")
-    payment = event.get("payment") or {}
     frappe.logger("waafipay").info({"webhook": event, "event_id": headers.get("X-Webhook-Event-Id")})
 
     # Answer 200 even when handling fails; the polling and the log pick it up instead of 8 retries.
-    if payment.get("reference_id"):
-        frappe.set_user("Administrator")
-        for method in frappe.get_hooks("payment_gateway_webhook"):
-            try:
-                frappe.get_attr(method)(reference_id=payment["reference_id"], event=event)
-            except Exception:
-                frappe.db.rollback()
-                frappe.log_error(title=f"WaafiPay webhook handler failed: {method}")
-
+    _run_webhook_handlers(payment.get("reference_id"), event)
     return Response("ok", status=200)
+
+
+def _run_webhook_handlers(reference_id, event):
+    if not reference_id:
+        return
+    frappe.set_user("Administrator")
+    for method in frappe.get_hooks("payment_gateway_webhook"):
+        try:
+            frappe.get_attr(method)(reference_id=reference_id, event=event)
+            frappe.db.commit()
+        except Exception:
+            frappe.db.rollback()
+            frappe.log_error(title=f"WaafiPay webhook handler failed: {method}")
+
+
+def _webhook_id(value):
+    return int(value) if str(value or "").isdigit() else value
 
 
 @frappe.whitelist()
